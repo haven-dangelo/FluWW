@@ -51,8 +51,9 @@ df <- df |> mutate(conf_flu_adjusted_norm=conf_flu_adjusted/all_cause_weekly)
 df_yw <- mutate(df, year_week=yearweek(year_week_dt))
 # #make tsibble
 ts <- tsibble(df_yw, index = year_week, key=county_fips)
-#toy counties (LA, Cook, Fulton, Suffolk)
-counties_CHC_toy<- c("06037", "17031", "13121", "25025")
+#toy counties (San Diego CA, Los Angeles CA, DuPage IL, Essex NJ, Orange FL)
+# present in CHC, NWSS and WastewaterSCAN; changed 2026-12-10 from LA, Cook, Fulton, Suffolk
+counties_CHC_toy<- c("06073", "06037", "17043", "34013", "12095")
 # counties_to_keep_CHC <- ts |>
 #   as_tibble() |>
 #   group_by(county_fips) |>
@@ -73,11 +74,11 @@ df_inpatient_all_cause_mean <- df_inpatient_all_cause |> group_by(county_fips, y
   ) |>
   ungroup()
 df_inpatient_all_cause_mean<- df_inpatient_all_cause_mean |> mutate(all_cause_weekly_mean_factor = all_cause_weekly/all_cause_weekly_mean,
-                                                               conf_flu_inpatient_adjusted=conf_flu_inpatient/all_cause_weekly_mean_factor,
-                                                               conf_flu_inpatient_adjusted_norm=conf_flu_inpatient_adjusted/all_cause_weekly)
+                                                                    conf_flu_inpatient_adjusted=conf_flu_inpatient/all_cause_weekly_mean_factor,
+                                                                    conf_flu_inpatient_adjusted_norm=conf_flu_inpatient_adjusted/all_cause_weekly)
 df_inpatient_outpatient <- left_join(df, df_inpatient_all_cause_mean, by=c("county_fips", "year_week", "year_week_dt")) |> mutate(conf_flu_outpatient=conf_flu - conf_flu_inpatient,
-                                                                 conf_flu_outpatient_adjusted=conf_flu_outpatient/ all_cause_weekly_mean_factor.x,
-                                                                 conf_flu_outpatient_adjusted_norm = conf_flu_outpatient_adjusted / all_cause_weekly.x) #check this
+                                                                                                                                  conf_flu_outpatient_adjusted=conf_flu_outpatient/ all_cause_weekly_mean_factor.x,
+                                                                                                                                  conf_flu_outpatient_adjusted_norm = conf_flu_outpatient_adjusted / all_cause_weekly.x) #check this
 
 
 
@@ -111,14 +112,15 @@ make_plot <- function(page) {
     theme(legend.position = "bottom")
 }
 
-n_total_pages <- n_pages(make_plot(1))
+# [ALL-COUNTY PLOTS OFF] all counties, before standardization; uncomment to save
+# n_total_pages <- n_pages(make_plot(1))
 
-# save all pages to one PDF
-pdf("flu_inpatient_outpatient_by_county.pdf", width = 11, height = 8.5)
-for (i in seq_len(n_total_pages)) {
-  print(make_plot(i))
-}
-dev.off()
+# # save all pages to one PDF
+# pdf("flu_inpatient_outpatient_by_county.pdf", width = 11, height = 8.5)
+# for (i in seq_len(n_total_pages)) {
+#   print(make_plot(i))
+# }
+# dev.off()
 
 
 # Standardization ---------------------------------------------------------
@@ -191,6 +193,72 @@ if (length(missing_toy) > 0) {
 saveRDS(flu_series, file = file.path(out_dir_ts, "county_flu_total_inpatient_outpatient_norm.RDS"))
 
 
+# Season all-cause method ---------------------------------------------------
+# [C4] (2026-12-10) A second CHC normalization, run alongside the one above.
+#   Method "python_method" (above, lines 45-80): the text instructions + Python code
+#     conf_flu_adjusted_norm = (conf_flu / (ac_weekly / ac_weekly_mean)) / ac_weekly
+#     inpatient and outpatient (= total - inpatient, on raw counts) get the same steps
+#   Method "season_allcause" (this block): as in the 06037 toy script
+#     inpatient  = conf_flu_inpatient / season_all_cause
+#     outpatient = (conf_flu_adj - conf_flu_inpatient) / season_all_cause
+#     total      = conf_flu_adj / season_all_cause
+#   conf_flu_adj and season_all_cause come from county_flu_ac_season_norm.RDS.
+#   Inpatient is NOT adjusted by the weekly factor here; only the total is.
+county_flu_ac_season_norm <- readRDS(file = "~/Library/CloudStorage/GoogleDrive-nd672@georgetown.edu/My Drive/Lab Files/GNAR_FLU/Data/Flu/county_flu_ac_season_norm.RDS") |>
+  as_tibble() |>
+  mutate(county_fips = str_pad(as.character(county_fips), 5, pad = "0"),
+         year_week   = yearweek(year_week_dt))
+
+inpatient_weekly <- read_csv("county_week_conf_flu_inpatient_imputed.csv") |>
+  transmute(county_fips = str_pad(as.character(county_fips), 5, pad = "0"),
+            year_week   = yearweek(year_week_dt),
+            conf_flu_inpatient = conf_flu)
+
+flu_series_season <- county_flu_ac_season_norm |>
+  left_join(inpatient_weekly, by = c("county_fips", "year_week")) |>
+  transmute(
+    county_fips,
+    is_toy           = county_fips %in% counties_CHC_toy,
+    year_week_dt     = as_date(year_week_dt),
+    year_week,
+    season_all_cause,
+    conf_flu,
+    conf_flu_adj,
+    conf_flu_inpatient,
+    conf_flu_outpatient = conf_flu_adj - conf_flu_inpatient,   # adjusted total - raw inpatient
+    total_norm       = conf_flu_adj / season_all_cause,
+    inpatient_norm   = conf_flu_inpatient / season_all_cause,
+    outpatient_norm  = (conf_flu_adj - conf_flu_inpatient) / season_all_cause,
+    # inpatient share of the adjusted total, bounded to [0, 1]
+    inpatient_prop   = if_else(conf_flu_adj > 0,
+                               pmax(pmin(conf_flu_inpatient / conf_flu_adj, 1), 0),
+                               NA_real_),
+    inpatient_all_cause = season_all_cause * inpatient_prop
+  )
+
+n_neg_outpatient_season <- sum(flu_series_season$conf_flu_outpatient < 0, na.rm = TRUE)
+if (n_neg_outpatient_season > 0) {
+  warning("[season_allcause] ", n_neg_outpatient_season,
+          " county-weeks have inpatient > adjusted total (negative outpatient).")
+}
+missing_toy_season <- setdiff(counties_CHC_toy, unique(flu_series_season$county_fips))
+if (length(missing_toy_season) > 0) {
+  warning("[season_allcause] Toy counties not found: ", paste(missing_toy_season, collapse = ", "))
+}
+
+saveRDS(flu_series_season,
+        file = file.path(out_dir_ts, "county_flu_total_inpatient_outpatient_norm_season_allcause.RDS"))
+
+# The two methods, run separately below
+flu_methods <- list(
+  python_method   = flu_series,          # text instructions + Python code
+  season_allcause = flu_series_season    # season all-cause definitions
+)
+method_titles <- c(python_method   = "Weekly all-cause method (instructions + Python)",
+                   season_allcause = "Season all-cause method")
+
+
+
 # Wastewater data ---------------------------------------------------------
 # CHANGE LOG (2026-12-10) -------------------------------------------------
 # [C1] Wastewater now comes from the saved outputs of flu_NWSS_clean.R and
@@ -214,7 +282,7 @@ saveRDS(flu_series, file = file.path(out_dir_ts, "county_flu_total_inpatient_out
 ww_baseline <- "epi_season"   # [C3] "epi_season" or "june"
 stopifnot(ww_baseline %in% c("epi_season", "june"))
 
-flu_counties <- unique(flu_series$county_fips)
+flu_counties <- unique(c(flu_series$county_fips, flu_series_season$county_fips))
 
 # [C1][C2] CDC NWSS Influenza A, cleaned and interpolated in flu_NWSS_clean.R
 cdc_wastewater_weekly <- readRDS(file.path(
@@ -244,63 +312,8 @@ wwscan_weekly <- readRDS(file.path(
   ) |>
   filter(county_fips %in% flu_counties)
 
-# Combine flu and wastewater. full_join keeps wastewater weeks with no flu data,
-# restricted to counties present in the flu data.
-combined_series <- flu_series |>
-  full_join(cdc_wastewater_weekly, by = c("county_fips", "year_week")) |>
-  full_join(wwscan_weekly,         by = c("county_fips", "year_week")) |>
-  mutate(
-    year_week_dt = coalesce(year_week_dt, as_date(year_week)),
-    is_toy       = county_fips %in% counties_CHC_toy
-  ) |>
-  arrange(county_fips, year_week)
 
-saveRDS(combined_series, file = file.path(out_dir_ts, "county_flu_wastewater_combined.RDS"))
-
-
-# Standardize flu and wastewater series -----------------------------------
-flu_series_standard <- combined_series |>
-  mutate(
-    month = month(year_week_dt),
-    yr    = year(year_week_dt),
-    # season runs October of year n to April of year n+1; May-September has no season
-    season_start = if_else(month >= 10, yr, yr - 1L),
-    season = if_else(month %in% epi_months,
-                     paste0(season_start, "-", season_start + 1),
-                     NA_character_)
-  ) |>
-  # a season counts only if all seven months (Oct-Apr) are present for that county,
-  # which drops partial seasons at the start and end of the series
-  group_by(county_fips, season) |>
-  mutate(complete_season = !is.na(season) & n_distinct(month) == length(epi_months)) |>
-  # [C3] baseline weeks for wastewater
-  mutate(ww_in_baseline = if (ww_baseline == "june") month == 6 else complete_season) |>
-  group_by(county_fips) |>
-  mutate(
-    across(c(total_norm, inpatient_norm, outpatient_norm, inpatient_all_cause),
-           ~ standardize_epi(.x, complete_season),
-           .names = "{.col}_standard"),
-    across(c(cdc_flu_a_wastewater, wwscan_flu_a_gc_g_dry_weight),
-           ~ standardize_epi(.x, ww_in_baseline),
-           .names = "{.col}_standard")
-  ) |>
-  ungroup() |>
-  as_tsibble(key = county_fips, index = year_week)
-
-saveRDS(flu_series_standard,
-        file = file.path(out_dir_std, "county_flu_wastewater_standard.RDS"))
-write_csv(as_tibble(flu_series_standard),
-          file.path(out_dir_std, "county_flu_wastewater_standard.csv"), na = "")
-
-# Toy counties: saved separately
-flu_series_standard_toy <- flu_series_standard |> filter(is_toy)
-saveRDS(flu_series_standard_toy,
-        file = file.path(out_dir_std, "toy_counties_flu_wastewater_standard.RDS"))
-write_csv(as_tibble(flu_series_standard_toy),
-          file.path(out_dir_std, "toy_counties_flu_wastewater_standard.csv"), na = "")
-
-
-# Long tables for plotting ------------------------------------------------
+# Plot settings and helpers -------------------------------------------------
 series_labels <- c(total_norm                   = "Total",
                    inpatient_norm               = "Inpatient",
                    outpatient_norm              = "Outpatient",
@@ -314,30 +327,6 @@ series_colors <- c(Total                 = "hotpink3",
                    `CDC wastewater`      = "purple4",
                    `WWScan wastewater`   = "goldenrod3")
 
-base_cols <- flu_series_standard |>
-  as_tibble() |>
-  mutate(county_label = if_else(is_toy, paste0(county_fips, " [toy]"), county_fips))
-
-# normalized (pre-standardization) series
-norm_long <- base_cols |>
-  select(county_fips, county_label, is_toy, year_week_dt, season, all_of(names(series_labels))) |>
-  pivot_longer(all_of(names(series_labels)), names_to = "series", values_to = "value") |>
-  mutate(series = factor(series_labels[series], levels = series_labels))
-
-# standardized series
-std_long <- base_cols |>
-  select(county_fips, county_label, is_toy, year_week_dt, season, ends_with("_standard")) |>
-  pivot_longer(ends_with("_standard"), names_to = "series", values_to = "value") |>
-  mutate(series = factor(series_labels[str_remove(series, "_standard$")], levels = series_labels))
-
-# original vs standardized, per series
-orig_vs_std_long <- bind_rows(
-  norm_long |> mutate(type = "Original"),
-  std_long  |> mutate(type = "Standardized")
-)
-
-
-# Plot helpers ------------------------------------------------------------
 make_pages <- function(data, title, color_var, colors, ncol = 2, nrow = 3,
                        y_lab = "Value") {
   counties <- sort(unique(data$county_label))
@@ -377,25 +366,27 @@ save_pages <- function(plots, file, width = 12, height = 14) {
 
 # Full plot set for one group of counties
 # by_season = TRUE gives one season per page and adds "_by_season" to file names
+# label is prefixed to every plot title (the method name)
 make_all_plots <- function(dir, prefix, norm_long, std_long, orig_vs_std_long,
-                           ncol, nrow, width, height, by_season = FALSE) {
+                           ncol, nrow, width, height, by_season = FALSE, label = "") {
   three <- c("Total", "Inpatient", "Outpatient")
   make_pages <- if (by_season) make_pages_by_season else make_pages
   sfx <- if (by_season) "_by_season" else ""
-
+  ttl <- function(x) if (nzchar(label)) paste0(label, ": ", x) else x
+  
   # 1. normalized series before standardization
   norm_long |>
     filter(series %in% three) |>
-    make_pages("Flu cases, adjusted and normalized", "series", series_colors,
-               ncol, nrow, y_lab = "Adjusted and normalized") |>
+    make_pages(ttl("Flu cases, normalized"), "series", series_colors,
+               ncol, nrow, y_lab = "Normalized") |>
     save_pages(file.path(dir, paste0(prefix, "_flu_total_inpatient_outpatient_norm_by_county", sfx, ".pdf")),
                width, height)
-
+  
   # 2. original vs standardized, one PDF per series
   for (s in levels(orig_vs_std_long$series)) {
     orig_vs_std_long |>
       filter(series == s) |>
-      make_pages(paste(s, "influenza: original vs standardized"), "type",
+      make_pages(ttl(paste(s, "influenza: original vs standardized")), "type",
                  c(Original = "grey40", Standardized = unname(series_colors[s])),
                  ncol, nrow) |>
       save_pages(file.path(dir, paste0(prefix, "_flu_",
@@ -403,50 +394,146 @@ make_all_plots <- function(dir, prefix, norm_long, std_long, orig_vs_std_long,
                                        "_original_vs_standardized_by_county", sfx, ".pdf")),
                  width, height)
   }
-
+  
   # 3. total, inpatient, outpatient standardized together
   std_long |>
     filter(series %in% three) |>
-    make_pages("Influenza: epidemic-period standardized", "series", series_colors,
+    make_pages(ttl("Influenza: epidemic-period standardized"), "series", series_colors,
                ncol, nrow, y_lab = "Standardized value") |>
     save_pages(file.path(dir, paste0(prefix, "_flu_total_inpatient_outpatient_standardized_by_county", sfx, ".pdf")),
                width, height)
-
+  
   # 4. clinical vs wastewater, standardized
   std_long |>
     filter(series %in% c(three, "CDC wastewater", "WWScan wastewater")) |>
-    make_pages("Influenza clinical and wastewater: epidemic-period standardized", "series",
+    make_pages(ttl("Influenza clinical and wastewater: epidemic-period standardized"), "series",
                series_colors, ncol, nrow, y_lab = "Standardized value") |>
     save_pages(file.path(dir, paste0(prefix, "_flu_clinical_and_wastewater_standardized_by_county", sfx, ".pdf")),
                width, height)
-
+  
   # 5. all standardized series, incl. inpatient all-cause
   std_long |>
-    make_pages("Influenza, all-cause and wastewater: epidemic-period standardized", "series",
+    make_pages(ttl("Influenza, all-cause and wastewater: epidemic-period standardized"), "series",
                series_colors, ncol, nrow, y_lab = "Standardized value") |>
     save_pages(file.path(dir, paste0(prefix, "_flu_all_series_standardized_by_county", sfx, ".pdf")),
                width, height)
 }
 
-# All counties (toy counties are labeled "[toy]" in facet strips)
-make_all_plots(fig_dir, "chc", norm_long, std_long, orig_vs_std_long,
-               ncol = 2, nrow = 3, width = 12, height = 14)
 
-# Toy counties only, saved to Figures/toy_counties/
-make_all_plots(toy_fig_dir, "toy",
-               filter(norm_long, is_toy),
-               filter(std_long, is_toy),
-               filter(orig_vs_std_long, is_toy),
-               ncol = 2, nrow = 2, width = 11, height = 8.5)
+# Run each method separately ------------------------------------------------
+# [C4] Same wastewater join, standardization and plots for each CHC method.
+# Outputs carry the method name:
+#   data:  ..._<method>.RDS / .csv
+#   plots: Figures/toy_counties/<method>/
+for (method in names(flu_methods)) {
+  
+  # Combine flu and wastewater. full_join keeps wastewater weeks with no flu data,
+  # restricted to counties present in the flu data.
+  combined_series <- flu_methods[[method]] |>
+    full_join(cdc_wastewater_weekly, by = c("county_fips", "year_week")) |>
+    full_join(wwscan_weekly,         by = c("county_fips", "year_week")) |>
+    mutate(
+      year_week_dt = coalesce(year_week_dt, as_date(year_week)),
+      is_toy       = county_fips %in% counties_CHC_toy
+    ) |>
+    arrange(county_fips, year_week)
+  
+  saveRDS(combined_series,
+          file = file.path(out_dir_ts, paste0("county_flu_wastewater_combined_", method, ".RDS")))
+  
+  # Standardize flu and wastewater series
+  flu_series_standard <- combined_series |>
+    mutate(
+      month = month(year_week_dt),
+      yr    = year(year_week_dt),
+      # season runs October of year n to April of year n+1; May-September has no season
+      season_start = if_else(month >= 10, yr, yr - 1L),
+      season = if_else(month %in% epi_months,
+                       paste0(season_start, "-", season_start + 1),
+                       NA_character_)
+    ) |>
+    # a season counts only if all seven months (Oct-Apr) are present for that county,
+    # which drops partial seasons at the start and end of the series
+    group_by(county_fips, season) |>
+    mutate(complete_season = !is.na(season) & n_distinct(month) == length(epi_months)) |>
+    # [C3] baseline weeks for wastewater
+    mutate(ww_in_baseline = if (ww_baseline == "june") month == 6 else complete_season) |>
+    group_by(county_fips) |>
+    mutate(
+      across(c(total_norm, inpatient_norm, outpatient_norm, inpatient_all_cause),
+             ~ standardize_epi(.x, complete_season),
+             .names = "{.col}_standard"),
+      across(c(cdc_flu_a_wastewater, wwscan_flu_a_gc_g_dry_weight),
+             ~ standardize_epi(.x, ww_in_baseline),
+             .names = "{.col}_standard")
+    ) |>
+    ungroup() |>
+    as_tsibble(key = county_fips, index = year_week)
+  
+  saveRDS(flu_series_standard,
+          file = file.path(out_dir_std, paste0("county_flu_wastewater_standard_", method, ".RDS")))
+  write_csv(as_tibble(flu_series_standard),
+            file.path(out_dir_std, paste0("county_flu_wastewater_standard_", method, ".csv")), na = "")
+  
+  # Toy counties: saved separately
+  flu_series_standard_toy <- flu_series_standard |> filter(is_toy)
+  saveRDS(flu_series_standard_toy,
+          file = file.path(out_dir_std, paste0("toy_counties_flu_wastewater_standard_", method, ".RDS")))
+  write_csv(as_tibble(flu_series_standard_toy),
+            file.path(out_dir_std, paste0("toy_counties_flu_wastewater_standard_", method, ".csv")), na = "")
+  
+  # Long tables for plotting
+  base_cols <- flu_series_standard |>
+    as_tibble() |>
+    mutate(county_label = if_else(is_toy, paste0(county_fips, " [toy]"), county_fips))
+  
+  # normalized (pre-standardization) series
+  norm_long <- base_cols |>
+    select(county_fips, county_label, is_toy, year_week_dt, season, all_of(names(series_labels))) |>
+    pivot_longer(all_of(names(series_labels)), names_to = "series", values_to = "value") |>
+    mutate(series = factor(series_labels[series], levels = series_labels))
+  
+  # standardized series
+  std_long <- base_cols |>
+    select(county_fips, county_label, is_toy, year_week_dt, season, ends_with("_standard")) |>
+    pivot_longer(ends_with("_standard"), names_to = "series", values_to = "value") |>
+    mutate(series = factor(series_labels[str_remove(series, "_standard$")], levels = series_labels))
+  
+  # original vs standardized, per series
+  orig_vs_std_long <- bind_rows(
+    norm_long |> mutate(type = "Original"),
+    std_long  |> mutate(type = "Standardized")
+  )
+  
+  # All counties (toy counties are labeled "[toy]" in facet strips)
+  # [ALL-COUNTY PLOTS OFF] all counties; uncomment to save
+  # make_all_plots(fig_dir, paste0("chc_", method), norm_long, std_long, orig_vs_std_long,
+  #                ncol = 2, nrow = 3, width = 12, height = 14, label = method_titles[[method]])
+  # [ALL-COUNTY PLOTS OFF] all counties, one season per page; uncomment to save
+  # make_all_plots(fig_dir, paste0("chc_", method), norm_long, std_long, orig_vs_std_long,
+  #                ncol = 2, nrow = 3, width = 12, height = 14, by_season = TRUE,
+  #                label = method_titles[[method]])
+  
+  # Toy counties only, saved to Figures/toy_counties/<method>/
+  toy_method_dir <- file.path(toy_fig_dir, method)
+  dir.create(toy_method_dir, showWarnings = FALSE, recursive = TRUE)
+  
+  make_all_plots(toy_method_dir, paste0("toy_", method),
+                 filter(norm_long, is_toy),
+                 filter(std_long, is_toy),
+                 filter(orig_vs_std_long, is_toy),
+                 ncol = 2, nrow = 3, width = 11, height = 11,
+                 label = method_titles[[method]])
+  
+  # Same plot set with one season per page
+  make_all_plots(toy_method_dir, paste0("toy_", method),
+                 filter(norm_long, is_toy),
+                 filter(std_long, is_toy),
+                 filter(orig_vs_std_long, is_toy),
+                 ncol = 2, nrow = 3, width = 11, height = 11, by_season = TRUE,
+                 label = method_titles[[method]])
+}
 
-# Same plot sets with one season per page
-make_all_plots(fig_dir, "chc", norm_long, std_long, orig_vs_std_long,
-               ncol = 2, nrow = 3, width = 12, height = 14, by_season = TRUE)
-make_all_plots(toy_fig_dir, "toy",
-               filter(norm_long, is_toy),
-               filter(std_long, is_toy),
-               filter(orig_vs_std_long, is_toy),
-               ncol = 2, nrow = 2, width = 11, height = 8.5, by_season = TRUE)
 
 
 # Faceted plots by Urbanization -------------------------------------------
@@ -455,33 +542,36 @@ NCHS_classifications <- read_csv("2023 NCHS classifications.csv") |>
   mutate(county_fips = str_pad(as.character(county_fips), 5, pad = "0"),
          `2023 Code` = as.factor(`2023 Code`))
 
-std_long_urb <- std_long |>
-  filter(series %in% c("Total", "Inpatient", "Outpatient", "CDC wastewater", "WWScan wastewater")) |>
-  left_join(NCHS_classifications |> select(county_fips, `2023 Code`), by = "county_fips")
+# [ALL-COUNTY PLOTS OFF] NCHS plots of all counties; uncomment to save
+# [C4] std_long now exists per method inside the loop above; after the loop it holds the
+#      last method (season_allcause). Move this block into the loop to plot both.
+# std_long_urb <- std_long |>
+#   filter(series %in% c("Total", "Inpatient", "Outpatient", "CDC wastewater", "WWScan wastewater")) |>
+#   left_join(NCHS_classifications |> select(county_fips, `2023 Code`), by = "county_fips")
 
-nchs_codes <- sort(unique(std_long_urb$`2023 Code`))
+# nchs_codes <- sort(unique(std_long_urb$`2023 Code`))
 
-nchs_plots <- map(nchs_codes, function(code) {
-  std_long_urb |>
-    filter(`2023 Code` == code) |>
-    make_pages(paste(code, "- Standardized influenza, clinical and wastewater"), "series", series_colors,
-               ncol = 2, nrow = 3, y_lab = "Standardized value")
-}) |>
-  list_flatten()
+# nchs_plots <- map(nchs_codes, function(code) {
+#   std_long_urb |>
+#     filter(`2023 Code` == code) |>
+#     make_pages(paste(code, "- Standardized influenza, clinical and wastewater"), "series", series_colors,
+#                ncol = 2, nrow = 3, y_lab = "Standardized value")
+# }) |>
+#   list_flatten()
 
-save_pages(nchs_plots, file.path(fig_dir, "chc_flu_clinical_and_wastewater_standardized_by_nchs_code.pdf"),
-           width = 14, height = 11)
+# save_pages(nchs_plots, file.path(fig_dir, "chc_flu_clinical_and_wastewater_standardized_by_nchs_code.pdf"),
+#            width = 14, height = 11)
 
-# One season per page, within each NCHS code
-nchs_plots_season <- map(nchs_codes, function(code) {
-  std_long_urb |>
-    filter(`2023 Code` == code) |>
-    make_pages_by_season(paste(code, "- Standardized influenza, clinical and wastewater"),
-                         "series", series_colors,
-                         ncol = 2, nrow = 3, y_lab = "Standardized value")
-}) |>
-  list_flatten()
+# # One season per page, within each NCHS code
+# nchs_plots_season <- map(nchs_codes, function(code) {
+#   std_long_urb |>
+#     filter(`2023 Code` == code) |>
+#     make_pages_by_season(paste(code, "- Standardized influenza, clinical and wastewater"),
+#                          "series", series_colors,
+#                          ncol = 2, nrow = 3, y_lab = "Standardized value")
+# }) |>
+#   list_flatten()
 
-save_pages(nchs_plots_season,
-           file.path(fig_dir, "chc_flu_clinical_and_wastewater_standardized_by_nchs_code_by_season.pdf"),
-           width = 14, height = 11)
+# save_pages(nchs_plots_season,
+#            file.path(fig_dir, "chc_flu_clinical_and_wastewater_standardized_by_nchs_code_by_season.pdf"),
+#            width = 14, height = 11)
