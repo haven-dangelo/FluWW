@@ -14,7 +14,9 @@ pacman::p_load(tidyverse,
                forecast,
                fable,
                ggforce,
-               mgcv)
+               mgcv,
+               st,
+               sf)
 
 # Import NWSS Wastewater Data ---------------------------------------------
 
@@ -46,10 +48,11 @@ CDC_Wastewater_Data_for_Influenza_A_20260910_clean_multi_yw|> group_by(county_fi
 
 
 # Drop sites serving fewer than 10,000 ------------------------------------
-CDC_Wastewater_Data_for_Influenza_A_20260910_clean_multi_yw_10k<- CDC_Wastewater_Data_for_Influenza_A_20260910_clean_multi_yw |> group_by(site) |> filter(population_served>10000)
-n_drop_nwss_site_10k <- n_distinct(CDC_Wastewater_Data_for_Influenza_A_20260910_clean_multi_yw_10k) - n_distinct(CDC_Wastewater_Data_for_Influenza_A_20260910_clean_multi_yw$county_fips)
+CDC_Wastewater_Data_for_Influenza_A_20260910_clean_multi_yw_dropped<- CDC_Wastewater_Data_for_Influenza_A_20260910_clean_multi_yw |> group_by(site) |> filter(as.numeric(population_served)>=5000)
+n_drop_nwss_site <-  n_distinct(CDC_Wastewater_Data_for_Influenza_A_20260910_clean_multi_yw$site) - n_distinct(CDC_Wastewater_Data_for_Influenza_A_20260910_clean_multi_yw_10k$site)
+n_drop_nwss_county <- n_distinct(CDC_Wastewater_Data_for_Influenza_A_20260910_clean_multi_yw$county_fips) - n_distinct(CDC_Wastewater_Data_for_Influenza_A_20260910_clean_multi_yw_10k$county_fips)
 # Aggregate to weekly scale -----------------------------------------------
-CDC_Wastewater_Data_for_Influenza_A_20260910_clean_multi_yw_aggregate<- CDC_Wastewater_Data_for_Influenza_A_20260910_clean_multi_yw_10k |> group_by(county_fips, year_week) |> summarise(pcr_target_flowpop_lin_sum=sum(pcr_target_flowpop_lin,na.rm=F), .groups = "drop")
+CDC_Wastewater_Data_for_Influenza_A_20260910_clean_multi_yw_aggregate<- CDC_Wastewater_Data_for_Influenza_A_20260910_clean_multi_yw_dropped |> group_by(county_fips, year_week) |> summarise(pcr_target_flowpop_lin_sum=sum(pcr_target_flowpop_lin,na.rm=F), .groups = "drop")
 
 # Make tsibble object -----------------------------------------------------
 CDC_Wastewater_Data_for_Influenza_A_20260910_clean_multi_yw_aggregate_ts <- tsibble(CDC_Wastewater_Data_for_Influenza_A_20260910_clean_multi_yw_aggregate, key=county_fips, index = year_week)
@@ -95,6 +98,31 @@ counties_keep_NWSS <- CDC_Wastewater_Data_for_Influenza_A_20260910_clean_multi_y
   ) |>
   pull(county_fips)
 n_dropped_nwss <- n_distinct(CDC_Wastewater_Data_for_Influenza_A_20260910_clean_multi_yw_aggregate_ts$county_fips)-n_distinct(counties_keep_NWSS)
+
+# Sites by county chloropleth ---------------------------------------------
+US_county_shape<- st_read("Shapefiles/cb_2020_us_county_5m/cb_2020_us_county_5m.shp")
+sites_by_county <- CDC_Wastewater_Data_for_Influenza_A_20260910_clean_multi_yw_dropped |>
+  group_by(county_fips) |>
+  summarise(n_sites = n_distinct(site), .groups = "drop") |>
+  mutate(GEOID = sprintf("%05s", as.character(county_fips)))
+
+US_county_shape_sites <- US_county_shape |>
+  mutate(GEOID = as.character(GEOID)) |>
+  left_join(sites_by_county, by = "GEOID")
+
+c<- ggplot(US_county_shape_sites) +
+  geom_sf(aes(fill = n_sites), color = NA) +
+  scale_fill_viridis_c(
+    option = "plasma",
+    na.value = "grey90",
+    name = "Number of sites"
+  ) +
+  labs(
+    title = "Wastewater Sites per County (Population Served >= 5,000)",
+    caption = "Grey counties have no sites in the filtered data"
+  ) +
+  theme_void()
+ggsave(c, file="")
 
 
 # Linear and Spline/GAM Interpolation -----------------------------------------------------------
