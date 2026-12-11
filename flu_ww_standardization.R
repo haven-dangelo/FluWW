@@ -444,8 +444,8 @@ for (method in names(flu_methods)) {
   # Standardize flu and wastewater series
   flu_series_standard <- combined_series |>
     mutate(
-      month = month(year_week_dt),
-      yr    = year(year_week_dt),
+      month = lubridate::month(year_week_dt),
+      yr    = lubridate::year(year_week_dt),   # surveillance masks year()
       # season runs October of year n to April of year n+1; May-September has no season
       season_start = if_else(month >= 10, yr, yr - 1L),
       season = if_else(month %in% epi_months,
