@@ -80,6 +80,30 @@ wwscan_flu_city_agg_with_county_info_clean_ts_gaps_plot <- wwscan_flu_city_agg_w
 ggplotly(wwscan_flu_city_agg_with_county_info_clean_ts_gaps_plot)
 ggsave(wwscan_flu_city_agg_with_county_info_clean_ts_gaps_plot, file="Figures/wwscan_gaps_plot.pdf")
 #Remove counties with inadequate data/avoid excessive interpolation
+# Limit missing imputation to epidemic period based on growth rates
+g_thresh <- 0.1   # growth threshold, in SDs per week (on the smoothed z-score)
+k        <- 2     # consecutive weeks of growth/decline required to count as "sustained"
+min_obs  <- 15    # minimum observed (non-NA) points within the epidemic window
+
+# TRUE only for runs of TRUE that last at least k weeks
+in_run <- function(flag, k) {
+  flag[is.na(flag)] <- FALSE
+  r <- rle(flag)
+  r$values <- r$values & r$lengths >= k
+  inverse.rle(r)
+}
+
+# Window = first week of sustained growth through the last week of sustained decline after it
+epi_window <- function(growing, declining) {
+  idx <- seq_along(growing)
+  s <- which(growing)[1]
+  if (is.na(s)) return(rep(FALSE, length(idx)))
+  e <- which(declining & idx > s)
+  if (!length(e)) return(rep(FALSE, length(idx)))
+  idx >= s & idx <= max(e)
+}
+
+
 counties_to_keep <- wwscan_flu_city_agg_with_county_info_clean_ts |> fill_gaps()|>
   as_tibble() |>
   mutate(month=month(year_week)) |>
@@ -96,6 +120,12 @@ counties_to_keep <- wwscan_flu_city_agg_with_county_info_clean_ts |> fill_gaps()
   filter(n_missing<=10, prop_non_missing>0.5, n_summer>0) |>
   pull(county_fips)
 n_dropped_WWSCAN <- n_distinct(wwscan_flu_city_agg_with_county_info_clean_ts$county_fips)-n_distinct(counties_to_keep)
+
+
+
+
+
+
 #Linear and Spline interpolation on missing data
 wwscan_flu_city_agg_with_county_info_clean_ts_imputed <- wwscan_flu_city_agg_with_county_info_clean_ts |> filter(county_fips %in% counties_to_keep)|> fill_gaps(.full = FALSE)|>  group_by_key()|> mutate(Influenza_A_gc_g_dry_weight_pop_wt_linear_interpolated=pmax(0,na_interpolation(Influenza_A_gc_g_dry_weight_pop_wt_sum, option="linear")),Influenza_A_gc_g_dry_weight_pop_wt_spline_interpolated = pmax(0,na_interpolation(Influenza_A_gc_g_dry_weight_pop_wt_sum, option="spline"))) 
 saveRDS(wwscan_flu_city_agg_with_county_info_clean_ts_imputed, file="~/Library/CloudStorage/GoogleDrive-nd672@georgetown.edu/My Drive/Lab Files/FluWW/Imputed_Time_Series/wwscan_flu_city_agg_with_county_info_clean_ts_imputed.RDS")
