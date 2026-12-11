@@ -254,7 +254,7 @@ flu_methods <- list(
   python_method   = flu_series,          # text instructions + Python code
   season_allcause = flu_series_season    # season all-cause definitions
 )
-method_titles <- c(python_method   = "Weekly all-cause method (instructions + Python)",
+method_titles <- c(python_method   = "Weekly all-cause method",
                    season_allcause = "Season all-cause method")
 
 
@@ -327,8 +327,9 @@ series_colors <- c(Total                 = "hotpink3",
                    `CDC wastewater`      = "purple4",
                    `WWScan wastewater`   = "goldenrod3")
 
+# Short title; method, season and page number go in the subtitle
 make_pages <- function(data, title, color_var, colors, ncol = 2, nrow = 3,
-                       y_lab = "Value") {
+                       y_lab = "Value", subtitle = NULL) {
   counties <- sort(unique(data$county_label))
   per_page <- ncol * nrow
   n_pg     <- ceiling(length(counties) / per_page)
@@ -340,19 +341,28 @@ make_pages <- function(data, title, color_var, colors, ncol = 2, nrow = 3,
       geom_line(na.rm = TRUE) +
       facet_wrap(~ county_label, scales = "free_y", ncol = ncol) +
       scale_color_manual(values = colors) +
-      labs(title = sprintf("%s (Page %d of %d)", title, pg, n_pg),
+      labs(title = title,
+           subtitle = paste(c(subtitle,
+                              if (n_pg > 1) sprintf("Page %d of %d", pg, n_pg)),
+                            collapse = "  |  "),
            x = "Week", y = y_lab, color = NULL) +
-      theme_minimal() +
-      theme(axis.text.x = element_text(angle = 45, hjust = 1),
+      theme_minimal(base_size = 11) +
+      theme(plot.title.position = "plot",
+            plot.title    = element_text(face = "bold", size = 15),
+            plot.subtitle = element_text(size = 11, colour = "grey35",
+                                         margin = margin(b = 8)),
+            strip.text    = element_text(face = "bold", size = 10),
+            axis.text.x   = element_text(angle = 45, hjust = 1),
             legend.position = "bottom")
   })
 }
 
 # Same as make_pages, but one season (Oct-Apr) per page; May-Sep weeks are dropped
-make_pages_by_season <- function(data, title, ...) {
+make_pages_by_season <- function(data, title, ..., subtitle = NULL) {
   seasons <- sort(unique(na.omit(data$season)))
   map(seasons, function(ssn) {
-    make_pages(filter(data, season == ssn), paste0(title, ", season ", ssn), ...)
+    make_pages(filter(data, season == ssn), title, ...,
+               subtitle = paste(c(subtitle, paste("Season", ssn)), collapse = "  |  "))
   }) |>
     list_flatten()
 }
@@ -366,19 +376,19 @@ save_pages <- function(plots, file, width = 12, height = 14) {
 
 # Full plot set for one group of counties
 # by_season = TRUE gives one season per page and adds "_by_season" to file names
-# label is prefixed to every plot title (the method name)
+# label (the method name) goes in every plot subtitle
 make_all_plots <- function(dir, prefix, norm_long, std_long, orig_vs_std_long,
                            ncol, nrow, width, height, by_season = FALSE, label = "") {
   three <- c("Total", "Inpatient", "Outpatient")
   make_pages <- if (by_season) make_pages_by_season else make_pages
   sfx <- if (by_season) "_by_season" else ""
-  ttl <- function(x) if (nzchar(label)) paste0(label, ": ", x) else x
+  sub <- if (nzchar(label)) label else NULL
   
   # 1. normalized series before standardization
   norm_long |>
     filter(series %in% three) |>
-    make_pages(ttl("Flu cases, normalized"), "series", series_colors,
-               ncol, nrow, y_lab = "Normalized") |>
+    make_pages("Normalized flu cases", "series", series_colors,
+               ncol, nrow, y_lab = "Normalized", subtitle = sub) |>
     save_pages(file.path(dir, paste0(prefix, "_flu_total_inpatient_outpatient_norm_by_county", sfx, ".pdf")),
                width, height)
   
@@ -386,9 +396,9 @@ make_all_plots <- function(dir, prefix, norm_long, std_long, orig_vs_std_long,
   for (s in levels(orig_vs_std_long$series)) {
     orig_vs_std_long |>
       filter(series == s) |>
-      make_pages(ttl(paste(s, "influenza: original vs standardized")), "type",
+      make_pages(paste0(s, ": original vs standardized"), "type",
                  c(Original = "grey40", Standardized = unname(series_colors[s])),
-                 ncol, nrow) |>
+                 ncol, nrow, subtitle = sub) |>
       save_pages(file.path(dir, paste0(prefix, "_flu_",
                                        str_replace_all(tolower(s), "[^a-z]+", "_"),
                                        "_original_vs_standardized_by_county", sfx, ".pdf")),
@@ -398,23 +408,23 @@ make_all_plots <- function(dir, prefix, norm_long, std_long, orig_vs_std_long,
   # 3. total, inpatient, outpatient standardized together
   std_long |>
     filter(series %in% three) |>
-    make_pages(ttl("Influenza: epidemic-period standardized"), "series", series_colors,
-               ncol, nrow, y_lab = "Standardized value") |>
+    make_pages("Standardized flu cases", "series", series_colors,
+               ncol, nrow, y_lab = "Standardized value", subtitle = sub) |>
     save_pages(file.path(dir, paste0(prefix, "_flu_total_inpatient_outpatient_standardized_by_county", sfx, ".pdf")),
                width, height)
   
   # 4. clinical vs wastewater, standardized
   std_long |>
     filter(series %in% c(three, "CDC wastewater", "WWScan wastewater")) |>
-    make_pages(ttl("Influenza clinical and wastewater: epidemic-period standardized"), "series",
-               series_colors, ncol, nrow, y_lab = "Standardized value") |>
+    make_pages("Standardized flu cases and wastewater", "series",
+               series_colors, ncol, nrow, y_lab = "Standardized value", subtitle = sub) |>
     save_pages(file.path(dir, paste0(prefix, "_flu_clinical_and_wastewater_standardized_by_county", sfx, ".pdf")),
                width, height)
   
   # 5. all standardized series, incl. inpatient all-cause
   std_long |>
-    make_pages(ttl("Influenza, all-cause and wastewater: epidemic-period standardized"), "series",
-               series_colors, ncol, nrow, y_lab = "Standardized value") |>
+    make_pages("All standardized series", "series",
+               series_colors, ncol, nrow, y_lab = "Standardized value", subtitle = sub) |>
     save_pages(file.path(dir, paste0(prefix, "_flu_all_series_standardized_by_county", sfx, ".pdf")),
                width, height)
 }
@@ -554,7 +564,7 @@ NCHS_classifications <- read_csv("2023 NCHS classifications.csv") |>
 # nchs_plots <- map(nchs_codes, function(code) {
 #   std_long_urb |>
 #     filter(`2023 Code` == code) |>
-#     make_pages(paste(code, "- Standardized influenza, clinical and wastewater"), "series", series_colors,
+#     make_pages(paste("NCHS", code, "- standardized flu and wastewater"), "series", series_colors,
 #                ncol = 2, nrow = 3, y_lab = "Standardized value")
 # }) |>
 #   list_flatten()
@@ -566,7 +576,7 @@ NCHS_classifications <- read_csv("2023 NCHS classifications.csv") |>
 # nchs_plots_season <- map(nchs_codes, function(code) {
 #   std_long_urb |>
 #     filter(`2023 Code` == code) |>
-#     make_pages_by_season(paste(code, "- Standardized influenza, clinical and wastewater"),
+#     make_pages_by_season(paste("NCHS", code, "- standardized flu and wastewater"),
 #                          "series", series_colors,
 #                          ncol = 2, nrow = 3, y_lab = "Standardized value")
 # }) |>
