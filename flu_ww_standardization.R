@@ -282,6 +282,14 @@ method_titles <- c(python_method   = "Weekly all-cause method",
 ww_baseline <- "epi_season"   # [C3] "epi_season" or "june"
 stopifnot(ww_baseline %in% c("epi_season", "june"))
 
+# [C5] (2026-12-10) Keep only the period with wastewater data, per county.
+#   TRUE:  each county starts at the first flu season (Oct-Apr) in which either
+#          wastewater source has data; earlier seasons are dropped before
+#          standardization, so CHC means and SDs use only that period.
+#          Counties with no wastewater data at all are dropped.
+#   FALSE: previous behavior (all weeks of the CHC series).
+restrict_to_ww_period <- TRUE
+
 flu_counties <- unique(c(flu_series$county_fips, flu_series_season$county_fips))
 
 # [C1][C2] CDC NWSS Influenza A, cleaned and interpolated in flu_NWSS_clean.R
@@ -447,6 +455,30 @@ for (method in names(flu_methods)) {
       is_toy       = county_fips %in% counties_CHC_toy
     ) |>
     arrange(county_fips, year_week)
+  
+  # [C5] Drop seasons before wastewater is available in each county.
+  # Cutoff = 1 October of the season in which wastewater starts; if wastewater
+  # starts in May-September, the cutoff is the first wastewater week itself.
+  if (restrict_to_ww_period) {
+    ww_start <- combined_series |>
+      filter(!is.na(cdc_flu_a_wastewater) | !is.na(wwscan_flu_a_gc_g_dry_weight)) |>
+      group_by(county_fips) |>
+      summarise(ww_first_week = min(year_week_dt), .groups = "drop") |>
+      mutate(
+        ww_m = lubridate::month(ww_first_week),
+        ww_y = lubridate::year(ww_first_week),
+        ww_season_start_yr = if_else(ww_m <= 4, ww_y - 1, ww_y),
+        ww_cutoff = pmin(ww_first_week, lubridate::make_date(ww_season_start_yr, 10, 1))
+      ) |>
+      select(county_fips, ww_first_week, ww_cutoff)
+    
+    n_before <- n_distinct(combined_series$county_fips)
+    combined_series <- combined_series |>
+      inner_join(ww_start, by = "county_fips") |>
+      filter(year_week_dt >= ww_cutoff)
+    message("[", method, "] kept ", n_distinct(combined_series$county_fips), " of ", n_before,
+            " counties with wastewater data; weeks before each county's first wastewater season dropped")
+  }
   
   saveRDS(combined_series,
           file = file.path(out_dir_ts, paste0("county_flu_wastewater_combined_", method, ".RDS")))
