@@ -276,7 +276,11 @@ method_titles <- c(python_method   = "Weekly all-cause method",
 #                       unchanged from the previous version of this script)
 #        "june"       = mean over June weeks, as in the cleaning scripts
 #      SD is over all weeks in both cases.
-# Run flu_NWSS_clean.R and flu_WWSCAN_clean.R first.
+# [C6] WastewaterSCAN is now rebuilt in this script from the raw CSV, repeating
+#      flu_WWSCAN_clean.R's steps without its "<= 10 missing weeks" county rule.
+# [C7] NWSS is now rebuilt in this script too, repeating flu_NWSS_clean.R's steps.
+# Neither cleaning script needs to be run first; this script reads the source files
+# directly and leaves both cleaning scripts and their outputs untouched.
 # --------------------------------------------------------------------------
 
 ww_baseline <- "epi_season"   # [C3] "epi_season" or "june"
@@ -292,33 +296,172 @@ restrict_to_ww_period <- TRUE
 
 flu_counties <- unique(c(flu_series$county_fips, flu_series_season$county_fips))
 
-# [C1][C2] CDC NWSS Influenza A, cleaned and interpolated in flu_NWSS_clean.R
-cdc_wastewater_weekly <- readRDS(file.path(
-  out_dir_ts, "CDC_Wastewater_Data_for_Influenza_A_20260910_clean_multi_yw_aggregate_ts_interpolated.RDS")) |>
+# [C7] (2026-12-10) CDC NWSS Influenza A, rebuilt here from the cleaned NWSS RDS.
+#      flu_NWSS_clean.R is NOT changed; its steps are repeated below unchanged:
+#        - sites listed under several counties split into one row per county
+#        - sites serving < 5,000 people dropped
+#        - weekly sum per county with na.rm = FALSE
+#        - county rule: > 20 observed weeks, > 75% observed, >= 1 summer (Jun-Sep)
+#          observation, > 1 season (seasons run July-June, as in that script)
+#        - gaps filled inside each county's range by linear interpolation, clipped at 0
+#      Only differences: numbers are read with to_num(), which also handles text with
+#      thousands separators ("120,000"), and county FIPS are zero-padded.
+to_num <- function(x) if (is.numeric(x)) x else readr::parse_number(as.character(x))
+
+nwss_raw <- readRDS("CDC_Wastewater_Data_for_Influenza_A_20260910_clean.RDS") |>
+  separate_rows(county_fips, sep = ",") |>
+  mutate(county_fips = str_pad(str_trim(county_fips), 5, pad = "0"),
+         year_week   = yearweek(sample_collect_date),
+         population_served      = to_num(population_served),
+         pcr_target_flowpop_lin = to_num(pcr_target_flowpop_lin)) |>
+  filter(population_served >= 5000)
+
+nwss_ts <- nwss_raw |>
+  group_by(county_fips, year_week) |>
+  summarise(pcr_target_flowpop_lin_sum = sum(pcr_target_flowpop_lin, na.rm = FALSE),
+            .groups = "drop") |>
+  tsibble(key = county_fips, index = year_week)
+
+nwss_counties_keep <- nwss_ts |>
+  fill_gaps() |>
   as_tibble() |>
-  ungroup() |>
+  mutate(
+    date   = as.Date(year_week),
+    month  = lubridate::month(date),
+    season = ifelse(lubridate::month(date) >= 7,
+                    paste0(lubridate::year(date), "-", lubridate::year(date) + 1),
+                    paste0(lubridate::year(date) - 1, "-", lubridate::year(date)))
+  ) |>
+  group_by(county_fips) |>
+  summarise(
+    n_total          = n(),
+    n_non_missing    = sum(!is.na(pcr_target_flowpop_lin_sum)),
+    prop_non_missing = n_non_missing / n_total,
+    n_summer         = sum(!is.na(pcr_target_flowpop_lin_sum) & month %in% 6:9),
+    n_seasons        = n_distinct(season),
+    .groups = "drop"
+  ) |>
+  filter(n_non_missing > 20, prop_non_missing > 0.75, n_summer > 0, n_seasons > 1) |>
+  pull(county_fips)
+message("[C7] NWSS counties kept: ", length(nwss_counties_keep))
+
+nwss_interpolated <- nwss_ts |>
+  filter(county_fips %in% nwss_counties_keep) |>
+  fill_gaps(.full = FALSE) |>
+  group_by_key() |>
+  mutate(pcr_target_flowpop_lin_sum_linear_interpolated =
+           pmax(0, na_interpolation(pcr_target_flowpop_lin_sum, option = "linear"))) |>
+  ungroup()
+saveRDS(nwss_interpolated,
+        file = file.path(out_dir_ts, "CDC_Wastewater_Data_for_Influenza_A_20260910_clean_multi_yw_aggregate_ts_interpolated_rebuilt.RDS"))
+
+cdc_wastewater_weekly <- nwss_interpolated |>
+  as_tibble() |>
   transmute(
-    county_fips = str_pad(as.character(county_fips), 5, pad = "0"),
+    county_fips,
     year_week,
     cdc_flu_a_wastewater          = pcr_target_flowpop_lin_sum_linear_interpolated,
     cdc_flu_a_wastewater_observed = pcr_target_flowpop_lin_sum
   ) |>
   filter(county_fips %in% flu_counties)
 
-# [C1][C2] WastewaterSCAN Influenza A, cleaned and interpolated in flu_WWSCAN_clean.R
-wwscan_weekly <- readRDS(file.path(
-  out_dir_ts, "wwscan_flu_city_agg_with_county_info_clean_ts_imputed.RDS")) |>
+# Previous version, reading the output of flu_NWSS_clean.R:
+# # [C1][C2] CDC NWSS Influenza A, cleaned and interpolated in flu_NWSS_clean.R
+# cdc_wastewater_weekly <- readRDS(file.path(
+#   out_dir_ts, "CDC_Wastewater_Data_for_Influenza_A_20260910_clean_multi_yw_aggregate_ts_interpolated.RDS")) |>
+#   as_tibble() |>
+#   ungroup() |>
+#   transmute(
+#     county_fips = str_pad(as.character(county_fips), 5, pad = "0"),
+#     year_week,
+#     cdc_flu_a_wastewater          = pcr_target_flowpop_lin_sum_linear_interpolated,
+#     cdc_flu_a_wastewater_observed = pcr_target_flowpop_lin_sum
+#   ) |>
+#   filter(county_fips %in% flu_counties)
+
+# [C6] (2026-12-10) WastewaterSCAN Influenza A, rebuilt here from the raw CSV with
+#      a relaxed county rule. flu_WWSCAN_clean.R is NOT changed; its steps are
+#      repeated below, with one difference:
+#        flu_WWSCAN_clean.R: filter(n_missing <= 10, prop_non_missing > 0.5, n_summer > 0)
+#        here:               filter(prop_non_missing > 0.5, n_summer > 0)
+#      Same as the cleaning script: NaN -> NA, ISO weeks starting Monday, weekly sum
+#      with na.rm = FALSE, lat/lon from the first sample, gaps filled inside each
+#      county's range by linear interpolation clipped at 0.
+wwscan_raw <- readr::read_csv(
+  "wwscan_flu_city_agg_with_county_info.csv",
+  col_types = cols(
+    collection_date = col_date(format = "%m/%d/%Y"),
+    FIPS = col_character()
+  ),
+  col_select = c("collection_date", "Influenza_A_gc_g_dry_weight_pop_wt", "lat", "lon", "FIPS")
+) |>
+  mutate(across(where(is.numeric), ~ ifelse(is.nan(.), NA, .))) |>
+  rename(county_fips = FIPS) |>
+  mutate(county_fips = str_pad(county_fips, 5, pad = "0"),
+         year_week   = yearweek(collection_date, week_start = 1)) |>
+  filter(county_fips %in% flu_counties)
+
+wwscan_ts <- wwscan_raw |>
+  group_by(year_week, county_fips) |>
+  summarise(
+    Influenza_A_gc_g_dry_weight_pop_wt_sum = sum(Influenza_A_gc_g_dry_weight_pop_wt, na.rm = FALSE),
+    lat = first(lat),
+    lon = first(lon),
+    .groups = "drop"
+  ) |>
+  as_tsibble(index = year_week, key = county_fips)
+
+wwscan_counties_keep <- wwscan_ts |>
+  fill_gaps() |>
   as_tibble() |>
-  ungroup() |>
+  mutate(month = lubridate::month(as_date(year_week))) |>
+  group_by(county_fips) |>
+  summarise(
+    n_total          = n(),
+    n_non_missing    = sum(!is.na(Influenza_A_gc_g_dry_weight_pop_wt_sum)),
+    prop_non_missing = n_non_missing / n_total,
+    n_summer         = sum(!is.na(Influenza_A_gc_g_dry_weight_pop_wt_sum) & month %in% 6:9),
+    .groups = "drop"
+  ) |>
+  filter(prop_non_missing > 0.5, n_summer > 0) |>   # [C6] "n_missing <= 10" removed
+  pull(county_fips)
+message("[C6] WastewaterSCAN counties kept with relaxed rule: ", length(wwscan_counties_keep))
+
+wwscan_imputed_relaxed <- wwscan_ts |>
+  filter(county_fips %in% wwscan_counties_keep) |>
+  fill_gaps(.full = FALSE) |>
+  group_by_key() |>
+  mutate(Influenza_A_gc_g_dry_weight_pop_wt_linear_interpolated =
+           pmax(0, na_interpolation(Influenza_A_gc_g_dry_weight_pop_wt_sum, option = "linear"))) |>
+  ungroup()
+saveRDS(wwscan_imputed_relaxed,
+        file = file.path(out_dir_ts, "wwscan_flu_city_agg_with_county_info_clean_ts_imputed_relaxed.RDS"))
+
+wwscan_weekly <- wwscan_imputed_relaxed |>
+  as_tibble() |>
   transmute(
-    county_fips = str_pad(as.character(county_fips), 5, pad = "0"),
+    county_fips,
     year_week,
     wwscan_flu_a_gc_g_dry_weight          = Influenza_A_gc_g_dry_weight_pop_wt_linear_interpolated,
     wwscan_flu_a_gc_g_dry_weight_observed = Influenza_A_gc_g_dry_weight_pop_wt_sum,
     wwscan_lat = lat,
     wwscan_lon = lon
-  ) |>
-  filter(county_fips %in% flu_counties)
+  )
+
+# Previous version, reading the output of flu_WWSCAN_clean.R (strict 10-week rule):
+# wwscan_weekly <- readRDS(file.path(
+#   out_dir_ts, "wwscan_flu_city_agg_with_county_info_clean_ts_imputed.RDS")) |>
+#   as_tibble() |>
+#   ungroup() |>
+#   transmute(
+#     county_fips = str_pad(as.character(county_fips), 5, pad = "0"),
+#     year_week,
+#     wwscan_flu_a_gc_g_dry_weight          = Influenza_A_gc_g_dry_weight_pop_wt_linear_interpolated,
+#     wwscan_flu_a_gc_g_dry_weight_observed = Influenza_A_gc_g_dry_weight_pop_wt_sum,
+#     wwscan_lat = lat,
+#     wwscan_lon = lon
+#   ) |>
+#   filter(county_fips %in% flu_counties)
 
 
 # Plot settings and helpers -------------------------------------------------
