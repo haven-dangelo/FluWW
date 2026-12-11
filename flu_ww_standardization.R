@@ -143,6 +143,79 @@ standardize_epi <- function(x, in_season) {
   (x - mean(x[in_season], na.rm = TRUE)) / s
 }
 
+# [C8] (2026-12-11) Growth-rate epidemic windows ---------------------------------
+# Defines each county's season from the data instead of the fixed Oct-Apr months.
+# Uses the epidemic-window method defined (but not applied) in flu_WWSCAN_clean.R:
+#   - z-score the series within the county, smooth it (3-week centered mean)
+#   - weekly growth = change in the smoothed z-score
+#   - "sustained growth"  = growth >  epi_g_thresh for at least epi_k weeks in a row
+#     "sustained decline" = growth < -epi_g_thresh for at least epi_k weeks in a row
+#   - window = first week of sustained growth through the last week of sustained
+#     decline after it, searched separately within each July-June year
+#   - a window counts only if the series has at least epi_min_obs observed weeks in it
+# The window then replaces the Oct-Apr season: it sets the baseline weeks for the
+# standardization mean and the seasons shown in the per-season plots.
+# [C9] Every season definition listed here is run and saved separately.
+season_definitions <- c("growth", "months")   # "growth" = data-defined windows; "months" = fixed Oct-Apr
+season_titles <- c(growth = "growth-rate windows", months = "Oct-Apr seasons")
+epi_window_series <- "total_norm" # series the windows are found from (any column in the
+# combined table, e.g. "cdc_flu_a_wastewater" or
+# "wwscan_flu_a_gc_g_dry_weight")
+epi_g_thresh <- 0.1   # growth threshold, in SDs per week (on the smoothed z-score)
+epi_k        <- 2     # consecutive weeks of growth/decline required to count as "sustained"
+epi_min_obs  <- 15    # minimum observed (non-NA) points within the epidemic window
+stopifnot(all(season_definitions %in% c("growth", "months")))
+
+# TRUE only for runs of TRUE that last at least k weeks (from flu_WWSCAN_clean.R)
+in_run <- function(flag, k) {
+  flag[is.na(flag)] <- FALSE
+  r <- rle(flag)
+  r$values <- r$values & r$lengths >= k
+  inverse.rle(r)
+}
+
+# Window = first week of sustained growth through the last week of sustained decline
+# after it (from flu_WWSCAN_clean.R)
+epi_window <- function(growing, declining) {
+  idx <- seq_along(growing)
+  s <- which(growing)[1]
+  if (is.na(s)) return(rep(FALSE, length(idx)))
+  e <- which(declining & idx > s)
+  if (!length(e)) return(rep(FALSE, length(idx)))
+  idx >= s & idx <= max(e)
+}
+
+# Replaces season / complete_season with the growth-rate windows.
+# Expects one row per county-week with columns county_fips, year_week, month, yr.
+apply_growth_epi_windows <- function(df, series_col) {
+  df |>
+    arrange(county_fips, year_week) |>
+    mutate(epi_year_start = if_else(month >= 7, yr, yr - 1L),   # July-June search years
+           epi_year       = paste0(epi_year_start, "-", epi_year_start + 1)) |>
+    group_by(county_fips) |>
+    mutate(
+      epi_z        = (.data[[series_col]] - mean(.data[[series_col]], na.rm = TRUE)) /
+        sd(.data[[series_col]], na.rm = TRUE),
+      epi_z_smooth = slider::slide_dbl(epi_z, ~ mean(.x, na.rm = TRUE),
+                                       .before = 1, .after = 1, .complete = FALSE),
+      epi_growth   = epi_z_smooth - dplyr::lag(epi_z_smooth)
+    ) |>
+    group_by(county_fips, epi_year) |>
+    mutate(
+      epi_growing      = in_run(epi_growth >  epi_g_thresh, epi_k),
+      epi_declining    = in_run(epi_growth < -epi_g_thresh, epi_k),
+      in_epi_window    = epi_window(epi_growing, epi_declining),
+      epi_window_n_obs = sum(in_epi_window & !is.na(.data[[series_col]])),
+      epi_window_valid = epi_window_n_obs >= epi_min_obs
+    ) |>
+    ungroup() |>
+    mutate(
+      season          = if_else(in_epi_window & epi_window_valid, epi_year, NA_character_),
+      complete_season = !is.na(season)
+    ) |>
+    select(-epi_year_start, -epi_z, -epi_z_smooth)
+}
+
 # One tidy table of the series to standardize.
 # county_fips is zero-padded so "06037" etc. match if read_csv parsed FIPS as numbers.
 flu_series <- df_inpatient_outpatient |>
@@ -581,11 +654,17 @@ make_all_plots <- function(dir, prefix, norm_long, std_long, orig_vs_std_long,
 }
 
 
-# Run each method separately ------------------------------------------------
+# Run each method x season definition separately ------------------------------
 # [C4] Same wastewater join, standardization and plots for each CHC method.
-# Outputs carry the method name:
-#   data:  ..._<method>.RDS / .csv
-#   plots: Figures/toy_counties/<method>/
+# [C9] Inside each method, every season definition is run separately.
+# Outputs carry both names:
+#   combined (before standardization): ..._combined_<method>.RDS   (same for both season definitions)
+#   standardized data: ..._standard_<method>_<season definition>.RDS / .csv
+#   growth windows:    epi_windows_<method>_growth.csv
+#   plots:             Figures/toy_counties/<method>_<season definition>/
+#   in memory:         standardized_results[["<method>_<season definition>"]]
+standardized_results <- list()   # [C9] one entry per <method>_<season definition>
+
 for (method in names(flu_methods)) {
   
   # Combine flu and wastewater. full_join keeps wastewater weeks with no flu data,
@@ -626,97 +705,124 @@ for (method in names(flu_methods)) {
   saveRDS(combined_series,
           file = file.path(out_dir_ts, paste0("county_flu_wastewater_combined_", method, ".RDS")))
   
-  # Standardize flu and wastewater series
-  flu_series_standard <- combined_series |>
-    mutate(
-      month = lubridate::month(year_week_dt),
-      yr    = lubridate::year(year_week_dt),   # surveillance masks year()
-      # season runs October of year n to April of year n+1; May-September has no season
-      season_start = if_else(month >= 10, yr, yr - 1L),
-      season = if_else(month %in% epi_months,
-                       paste0(season_start, "-", season_start + 1),
-                       NA_character_)
-    ) |>
-    # a season counts only if all seven months (Oct-Apr) are present for that county,
-    # which drops partial seasons at the start and end of the series
-    group_by(county_fips, season) |>
-    mutate(complete_season = !is.na(season) & n_distinct(month) == length(epi_months)) |>
-    # [C3] baseline weeks for wastewater
-    mutate(ww_in_baseline = if (ww_baseline == "june") month == 6 else complete_season) |>
-    group_by(county_fips) |>
-    mutate(
-      across(c(total_norm, inpatient_norm, outpatient_norm, inpatient_all_cause),
-             ~ standardize_epi(.x, complete_season),
-             .names = "{.col}_standard"),
-      across(c(cdc_flu_a_wastewater, wwscan_flu_a_gc_g_dry_weight),
-             ~ standardize_epi(.x, ww_in_baseline),
-             .names = "{.col}_standard")
-    ) |>
-    ungroup() |>
-    as_tsibble(key = county_fips, index = year_week)
-  
-  saveRDS(flu_series_standard,
-          file = file.path(out_dir_std, paste0("county_flu_wastewater_standard_", method, ".RDS")))
-  write_csv(as_tibble(flu_series_standard),
-            file.path(out_dir_std, paste0("county_flu_wastewater_standard_", method, ".csv")), na = "")
-  
-  # Toy counties: saved separately
-  flu_series_standard_toy <- flu_series_standard |> filter(is_toy)
-  saveRDS(flu_series_standard_toy,
-          file = file.path(out_dir_std, paste0("toy_counties_flu_wastewater_standard_", method, ".RDS")))
-  write_csv(as_tibble(flu_series_standard_toy),
-            file.path(out_dir_std, paste0("toy_counties_flu_wastewater_standard_", method, ".csv")), na = "")
-  
-  # Long tables for plotting
-  base_cols <- flu_series_standard |>
-    as_tibble() |>
-    mutate(county_label = if_else(is_toy, paste0(county_fips, " [toy]"), county_fips))
-  
-  # normalized (pre-standardization) series
-  norm_long <- base_cols |>
-    select(county_fips, county_label, is_toy, year_week_dt, season, all_of(names(series_labels))) |>
-    pivot_longer(all_of(names(series_labels)), names_to = "series", values_to = "value") |>
-    mutate(series = factor(series_labels[series], levels = series_labels))
-  
-  # standardized series
-  std_long <- base_cols |>
-    select(county_fips, county_label, is_toy, year_week_dt, season, ends_with("_standard")) |>
-    pivot_longer(ends_with("_standard"), names_to = "series", values_to = "value") |>
-    mutate(series = factor(series_labels[str_remove(series, "_standard$")], levels = series_labels))
-  
-  # original vs standardized, per series
-  orig_vs_std_long <- bind_rows(
-    norm_long |> mutate(type = "Original"),
-    std_long  |> mutate(type = "Standardized")
-  )
-  
-  # All counties (toy counties are labeled "[toy]" in facet strips)
-  # [ALL-COUNTY PLOTS OFF] all counties; uncomment to save
-  # make_all_plots(fig_dir, paste0("chc_", method), norm_long, std_long, orig_vs_std_long,
-  #                ncol = 2, nrow = 3, width = 12, height = 14, label = method_titles[[method]])
-  # [ALL-COUNTY PLOTS OFF] all counties, one season per page; uncomment to save
-  # make_all_plots(fig_dir, paste0("chc_", method), norm_long, std_long, orig_vs_std_long,
-  #                ncol = 2, nrow = 3, width = 12, height = 14, by_season = TRUE,
-  #                label = method_titles[[method]])
-  
-  # Toy counties only, saved to Figures/toy_counties/<method>/
-  toy_method_dir <- file.path(toy_fig_dir, method)
-  dir.create(toy_method_dir, showWarnings = FALSE, recursive = TRUE)
-  
-  make_all_plots(toy_method_dir, paste0("toy_", method),
-                 filter(norm_long, is_toy),
-                 filter(std_long, is_toy),
-                 filter(orig_vs_std_long, is_toy),
-                 ncol = 2, nrow = 3, width = 11, height = 11,
-                 label = method_titles[[method]])
-  
-  # Same plot set with one season per page
-  make_all_plots(toy_method_dir, paste0("toy_", method),
-                 filter(norm_long, is_toy),
-                 filter(std_long, is_toy),
-                 filter(orig_vs_std_long, is_toy),
-                 ncol = 2, nrow = 3, width = 11, height = 11, by_season = TRUE,
-                 label = method_titles[[method]])
+  # [C9] Run each season definition separately; every output name carries
+  # <method>_<season definition>, so no run overwrites another.
+  for (season_def in season_definitions) {
+    run_id    <- paste(method, season_def, sep = "_")
+    run_label <- paste0(method_titles[[method]], ", ", season_titles[[season_def]])
+    
+    # Standardize flu and wastewater series
+    flu_series_seasons <- combined_series |>
+      mutate(
+        month = lubridate::month(year_week_dt),
+        yr    = lubridate::year(year_week_dt),   # surveillance masks year()
+        # season runs October of year n to April of year n+1; May-September has no season
+        season_start = if_else(month >= 10, yr, yr - 1L),
+        season = if_else(month %in% epi_months,
+                         paste0(season_start, "-", season_start + 1),
+                         NA_character_)
+      ) |>
+      # a season counts only if all seven months (Oct-Apr) are present for that county,
+      # which drops partial seasons at the start and end of the series
+      group_by(county_fips, season) |>
+      mutate(complete_season = !is.na(season) & n_distinct(month) == length(epi_months)) |>
+      ungroup()
+    
+    # [C8] Replace the fixed Oct-Apr seasons with growth-rate epidemic windows
+    if (season_def == "growth") {
+      flu_series_seasons <- apply_growth_epi_windows(flu_series_seasons, epi_window_series)
+      epi_windows <- flu_series_seasons |>
+        filter(in_epi_window) |>
+        group_by(county_fips, epi_year) |>
+        summarise(window_start = min(year_week_dt), window_end = max(year_week_dt),
+                  n_weeks = n(), n_obs = first(epi_window_n_obs), valid = first(epi_window_valid),
+                  .groups = "drop")
+      write_csv(epi_windows, file.path(out_dir_std, paste0("epi_windows_", run_id, ".csv")))
+      message("[C8][", run_id, "] growth-rate windows from ", epi_window_series, ": ",
+              sum(epi_windows$valid), " valid county-seasons in ",
+              n_distinct(epi_windows$county_fips[epi_windows$valid]), " counties")
+    }
+    
+    flu_series_standard <- flu_series_seasons |>
+      # [C3] baseline weeks for wastewater
+      mutate(ww_in_baseline = if (ww_baseline == "june") month == 6 else complete_season) |>
+      group_by(county_fips) |>
+      mutate(
+        across(c(total_norm, inpatient_norm, outpatient_norm, inpatient_all_cause),
+               ~ standardize_epi(.x, complete_season),
+               .names = "{.col}_standard"),
+        across(c(cdc_flu_a_wastewater, wwscan_flu_a_gc_g_dry_weight),
+               ~ standardize_epi(.x, ww_in_baseline),
+               .names = "{.col}_standard")
+      ) |>
+      ungroup() |>
+      as_tsibble(key = county_fips, index = year_week)
+    
+    standardized_results[[run_id]] <- flu_series_standard   # [C9] keep every run in memory
+    
+    saveRDS(flu_series_standard,
+            file = file.path(out_dir_std, paste0("county_flu_wastewater_standard_", run_id, ".RDS")))
+    write_csv(as_tibble(flu_series_standard),
+              file.path(out_dir_std, paste0("county_flu_wastewater_standard_", run_id, ".csv")), na = "")
+    
+    # Toy counties: saved separately
+    flu_series_standard_toy <- flu_series_standard |> filter(is_toy)
+    saveRDS(flu_series_standard_toy,
+            file = file.path(out_dir_std, paste0("toy_counties_flu_wastewater_standard_", run_id, ".RDS")))
+    write_csv(as_tibble(flu_series_standard_toy),
+              file.path(out_dir_std, paste0("toy_counties_flu_wastewater_standard_", run_id, ".csv")), na = "")
+    
+    # Long tables for plotting
+    base_cols <- flu_series_standard |>
+      as_tibble() |>
+      mutate(county_label = if_else(is_toy, paste0(county_fips, " [toy]"), county_fips))
+    
+    # normalized (pre-standardization) series
+    norm_long <- base_cols |>
+      select(county_fips, county_label, is_toy, year_week_dt, season, all_of(names(series_labels))) |>
+      pivot_longer(all_of(names(series_labels)), names_to = "series", values_to = "value") |>
+      mutate(series = factor(series_labels[series], levels = series_labels))
+    
+    # standardized series
+    std_long <- base_cols |>
+      select(county_fips, county_label, is_toy, year_week_dt, season, ends_with("_standard")) |>
+      pivot_longer(ends_with("_standard"), names_to = "series", values_to = "value") |>
+      mutate(series = factor(series_labels[str_remove(series, "_standard$")], levels = series_labels))
+    
+    # original vs standardized, per series
+    orig_vs_std_long <- bind_rows(
+      norm_long |> mutate(type = "Original"),
+      std_long  |> mutate(type = "Standardized")
+    )
+    
+    # All counties (toy counties are labeled "[toy]" in facet strips)
+    # [ALL-COUNTY PLOTS OFF] all counties; uncomment to save
+    # make_all_plots(fig_dir, paste0("chc_", run_id), norm_long, std_long, orig_vs_std_long,
+    #                ncol = 2, nrow = 3, width = 12, height = 14, label = run_label)
+    # [ALL-COUNTY PLOTS OFF] all counties, one season per page; uncomment to save
+    # make_all_plots(fig_dir, paste0("chc_", run_id), norm_long, std_long, orig_vs_std_long,
+    #                ncol = 2, nrow = 3, width = 12, height = 14, by_season = TRUE,
+    #                label = run_label)
+    
+    # Toy counties only, saved to Figures/toy_counties/<method>/
+    toy_method_dir <- file.path(toy_fig_dir, run_id)
+    dir.create(toy_method_dir, showWarnings = FALSE, recursive = TRUE)
+    
+    make_all_plots(toy_method_dir, paste0("toy_", run_id),
+                   filter(norm_long, is_toy),
+                   filter(std_long, is_toy),
+                   filter(orig_vs_std_long, is_toy),
+                   ncol = 2, nrow = 3, width = 11, height = 11,
+                   label = run_label)
+    
+    # Same plot set with one season per page
+    make_all_plots(toy_method_dir, paste0("toy_", run_id),
+                   filter(norm_long, is_toy),
+                   filter(std_long, is_toy),
+                   filter(orig_vs_std_long, is_toy),
+                   ncol = 2, nrow = 3, width = 11, height = 11, by_season = TRUE,
+                   label = run_label)
+  }
 }
 
 
@@ -728,8 +834,9 @@ NCHS_classifications <- read_csv("2023 NCHS classifications.csv") |>
          `2023 Code` = as.factor(`2023 Code`))
 
 # [ALL-COUNTY PLOTS OFF] NCHS plots of all counties; uncomment to save
-# [C4] std_long now exists per method inside the loop above; after the loop it holds the
-#      last method (season_allcause). Move this block into the loop to plot both.
+# [C4][C9] std_long exists per run inside the loop above; after the loop it holds the
+#      last run (season_allcause_months). Move this block into the inner loop, and add
+#      run_id to the file names, to plot every run.
 # std_long_urb <- std_long |>
 #   filter(series %in% c("Total", "Inpatient", "Outpatient", "CDC wastewater", "WWScan wastewater")) |>
 #   left_join(NCHS_classifications |> select(county_fips, `2023 Code`), by = "county_fips")
