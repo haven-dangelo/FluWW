@@ -28,6 +28,36 @@ wwscan_flu_city_agg_with_county_info <- readr::read_csv(
     "FIPS"
   )
 )
+
+# Import site-level data and filter for detection -------------------------
+wwscan_data_descriptor_SDR_2024_Update<- readr::read_csv("wwscan_data_descriptor_SDR_2024_Update.csv")
+WWSCAN_AllPlants_SDR_2025 <- readr::read_csv("wwscan_data_descriptor_SDR_2024_Update.csv")
+
+# stack/merge site-level datasets -----------------------------------------
+id_cols <- c("Site_Name", "City", "State", "State_Abbr", "Plant",
+             "Population_Served", "Year", "Month", "Day")
+
+keep_flu_a <- function(df) {
+  names(df) <- names(df) %>%
+    str_trim() %>%
+    str_replace_all("\\s+", "_") %>%                     # "BCoV Recovery LCI" -> "BCoV_Recovery_LCI"
+    str_replace_all("dry_weigh(?!t)", "dry_weight")
+  df %>% select(all_of(id_cols),
+                matches("^BCoV_Recovery"),               # recovery control
+                matches("^PMMoV_"),                      # fecal-strength normalizer
+                matches("^(Influenza_A|InfA_H\\d)_"))
+}
+wwscan_data_descriptor_SDR_2024_Update <- keep_flu_a(wwscan_data_descriptor_SDR_2024_Update)
+WWSCAN_AllPlants_SDR_2025<- keep_flu_a(WWSCAN_AllPlants_SDR_2025)
+WWSCAN_AllPlants_SDR_24_25 <- bind_rows(`2024`=wwscan_data_descriptor_SDR_2024_Update, `2025`=WWSCAN_AllPlants_SDR_2025, .id="source")
+# Remove duplicates
+WWSCAN_AllPlants_SDR_24_25 <- WWSCAN_AllPlants_SDR_24_25 %>%
+  distinct(across(-source), .keep_all = TRUE) %>%
+  distinct(Site_Name, Plant, Year, Month, Day, .keep_all = TRUE) %>%
+  mutate(Date = as.Date(paste(Year, Month, Day, sep = "-"))) %>%
+  arrange(Site_Name, Date)
+
+
 # Import CHC data for comparison ------------------------------------------
 county_flu_ac_season_norm <- readRDS(file = "~/Library/CloudStorage/GoogleDrive-nd672@georgetown.edu/My Drive/Lab Files/GNAR_FLU/Data/Flu/county_flu_ac_season_norm.RDS")|> mutate(year_week=yearweek(year_week_dt))
 
@@ -47,6 +77,10 @@ wwscan_flu_city_agg_with_county_info_clean<-wwscan_flu_city_agg_with_county_info
 wwscan_flu_city_agg_with_county_info_clean_yw <- wwscan_flu_city_agg_with_county_info_clean |> mutate(year_week =
                                                                                                         yearweek(collection_date, week_start = 1)) |> rename(county_fips = FIPS) |>relocate(year_week, .after =
                                                                                                                                                                               collection_date)
+
+
+
+
 #keep only common counties
 wwscan_flu_city_agg_with_county_info_clean_yw_common <- wwscan_flu_city_agg_with_county_info_clean_yw |> filter(county_fips %in% common_FIPS)
 county_flu_ac_season_norm_common <- county_flu_ac_season_norm |> filter(county_fips %in% common_FIPS)
@@ -79,29 +113,29 @@ wwscan_flu_city_agg_with_county_info_clean_ts_gaps_plot <- wwscan_flu_city_agg_w
   theme(legend.position = "bottom")
 ggplotly(wwscan_flu_city_agg_with_county_info_clean_ts_gaps_plot)
 ggsave(wwscan_flu_city_agg_with_county_info_clean_ts_gaps_plot, file="Figures/wwscan_gaps_plot.pdf")
-#Remove counties with inadequate data/avoid excessive interpolation
-# Limit missing imputation to epidemic period based on growth rates
-g_thresh <- 0.1   # growth threshold, in SDs per week (on the smoothed z-score)
-k        <- 2     # consecutive weeks of growth/decline required to count as "sustained"
-min_obs  <- 15    # minimum observed (non-NA) points within the epidemic window
-
-# TRUE only for runs of TRUE that last at least k weeks
-in_run <- function(flag, k) {
-  flag[is.na(flag)] <- FALSE
-  r <- rle(flag)
-  r$values <- r$values & r$lengths >= k
-  inverse.rle(r)
-}
+# #Remove counties with inadequate data/avoid excessive interpolation
+# # Limit missing imputation to epidemic period based on growth rates
+# g_thresh <- 0.1   # growth threshold, in SDs per week (on the smoothed z-score)
+# k        <- 2     # consecutive weeks of growth/decline required to count as "sustained"
+# min_obs  <- 15    # minimum observed (non-NA) points within the epidemic window
+# 
+# # TRUE only for runs of TRUE that last at least k weeks
+# in_run <- function(flag, k) {
+#   flag[is.na(flag)] <- FALSE
+#   r <- rle(flag)
+#   r$values <- r$values & r$lengths >= k
+#   inverse.rle(r)
+# }
 
 # Window = first week of sustained growth through the last week of sustained decline after it
-epi_window <- function(growing, declining) {
-  idx <- seq_along(growing)
-  s <- which(growing)[1]
-  if (is.na(s)) return(rep(FALSE, length(idx)))
-  e <- which(declining & idx > s)
-  if (!length(e)) return(rep(FALSE, length(idx)))
-  idx >= s & idx <= max(e)
-}
+# epi_window <- function(growing, declining) {
+#   idx <- seq_along(growing)
+#   s <- which(growing)[1]
+#   if (is.na(s)) return(rep(FALSE, length(idx)))
+#   e <- which(declining & idx > s)
+#   if (!length(e)) return(rep(FALSE, length(idx)))
+#   idx >= s & idx <= max(e)
+# }
 
 
 counties_to_keep <- wwscan_flu_city_agg_with_county_info_clean_ts |> fill_gaps()|>
